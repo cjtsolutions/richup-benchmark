@@ -267,14 +267,8 @@ async def get_board_text() -> dict:
 ))
 async def poll_events(cursor: int = -25) -> dict:
     s = _sess()
-    evs = list(s.client.events)
-    n = len(evs)
-    start = max(0, cursor) if cursor >= 0 else max(0, n + cursor)
-    return {
-        "ok": True,
-        "cursor": n,
-        "events": evs[start:],
-    }
+    n, events = s.client.events_since(cursor)
+    return {"ok": True, "cursor": n, "events": events}
 
 
 # ====================================================================== turn

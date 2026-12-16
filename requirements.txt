@@ -13,3 +13,4 @@ python-socketio==5.17.0
 simple-websocket==1.1.0
 websocket-client==1.9.2
 websockets==17.1
+jsonschema==4.26.0

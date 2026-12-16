@@ -32,7 +32,7 @@ ACK_TIMEOUT = 10.0
 JOIN_TIMEOUT = 30.0
 
 # events after which the game state is worth re-syncing from the server
-_STATE_CHANGE_EVENTS = {
+STATE_CHANGE_EVENTS = {
     ev.GAME_STARTED, ev.GAME_ENDED, ev.DICE_ROLLED, ev.TURN_ENDED,
     ev.PURCHASE_SUCCESS, ev.PROPERTY_SOLD, ev.CITY_LEVEL_CHANGED,
     ev.PROPERTY_MORTGAGED, ev.PROPERTY_MORTGAGE_LIFTED,
@@ -99,6 +99,8 @@ class RichUpClient:
         self.game_end_payload: dict | None = None
         self.participants: dict[str, dict] = {}    # playerId -> participant
 
+        self._event_count = 0
+        self._event_ready = asyncio.Event()
         self.events: deque[dict] = deque(maxlen=1000)   # raw event log
         self._handlers: dict[str, list[EventHandler]] = {}
         self._room_id: str | None = None
@@ -273,7 +275,24 @@ class RichUpClient:
         self._handlers.setdefault(event, []).append(fn)
 
     # -------------------------------------------------------------- internal
+    def events_since(self, cursor: int) -> tuple[int, list[dict]]:
+        """Read retained events using an absolute cursor or a negative tail size."""
+        count = self._event_count
+        pending = -cursor if cursor < 0 else count - cursor
+        return count, list(self.events)[-pending:] if pending > 0 else []
+
+    async def wait_for_events(self, cursor: int, names: set[str]) -> None:
+        """Sleep until a matching event, including those received during inference."""
+        while True:
+            self._event_ready.clear()
+            cursor, batch = self.events_since(cursor)
+            if any(item["event"] in names for item in batch):
+                return
+            await self._event_ready.wait()
+
     def _log_event(self, event: str, data: Any) -> None:
+        self._event_count += 1
+        self._event_ready.set()
         self.events.append({"t": time.time(), "event": event, "data": data})
         if self.verbose:
             log.info("<< %s %s", event, json.dumps(data)[:300])
@@ -346,7 +365,7 @@ class RichUpClient:
         for fn in self._handlers.get("*", []):
             asyncio.ensure_future(self._safe(fn, {"event": event, "data": data}))
 
-        if self.auto_sync and event in _STATE_CHANGE_EVENTS:
+        if self.auto_sync and event in STATE_CHANGE_EVENTS:
             self._schedule_sync()
 
     async def _calibrate_clock(self) -> None:
@@ -367,13 +386,15 @@ class RichUpClient:
         except Exception as e:  # noqa: BLE001
             log.debug("auto-sync failed: %s", e)
 
-    async def sync(self, timeout: float = 10.0) -> dict | None:
+    async def sync(self, timeout: float = 10.0, *, require_fresh: bool = False) -> dict | None:
         """Force a state refresh; returns the fresh gameState dict."""
         before = self._sync_seq
         await self._act(ev.REQUEST_SYNC, {"snapshot": ""})
         deadline = asyncio.get_running_loop().time() + timeout
         while self._sync_seq == before:
             if asyncio.get_running_loop().time() > deadline:
+                if require_fresh:
+                    raise ActionError("SYNC_TIMEOUT", "No fresh game state received")
                 break
             await asyncio.sleep(0.05)
         return self.game_state

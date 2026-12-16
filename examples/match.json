@@ -1,0 +1,11 @@
+{
+  "players": [
+    {"model": "openai/gpt-4o-mini"},
+    {"model": "anthropic/claude-sonnet-4"}
+  ],
+  "max_calls": 500,
+  "timeout_s": 45,
+  "match_seconds": 3600,
+  "auction": true,
+  "mortgage": true
+}

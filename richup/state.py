@@ -116,7 +116,7 @@ def clock_info(client, gs: dict | None = None) -> dict:
     cfg = tc.get("config") or {}
     turn = tc.get("turn") or {}
     cur = current_player(gs) or {}
-    now = client.server_now_ms()
+    now = turn.get("auctionPausedAt") or client.server_now_ms()
     started = turn.get("turnStartedAt") or now
     grace = cfg.get("debtGraceMs") if turn.get("debtGraceLatched") \
         else cfg.get("graceMs", 20000)
@@ -129,6 +129,7 @@ def clock_info(client, gs: dict | None = None) -> dict:
     my_clock = me_p.get("clock") or {}
     return {
         "turnExpiresInMs": int(expires - now),
+        "pausedForAuction": bool(turn.get("auctionPausedAt")),
         "graceEndsInMs": int(reserve_starts - now),
         "currentPlayerBankMs": cur_bank,
         "myBankMs": my_clock.get("bankMs"),
@@ -268,6 +269,10 @@ def available_actions(client) -> list[str]:
     # trades/property management generally available to players
     if client.is_player and not me_.get("bankruptedAt"):
         acts += ["create_trade", "chat"]
+        if any(t.get("recipientId") == client.self_player_id for t in s["trades"]):
+            acts += ["confirm_trade", "decline_trade"]
+        if any(t.get("initiatorId") == client.self_player_id for t in s["trades"]):
+            acts.append("delete_trade")
         owned = [b for b in gs.get("blocks") or []
                  if b.get("ownerId") == client.self_player_id]
         if owned:
@@ -372,7 +377,8 @@ def render(client, *, recent_events: int = 10, show_board: bool = True) -> str:
             )
             out.append("board: " + track)
 
-    evs = [e for e in client.events if e["event"] not in ("connect",)][-recent_events:]
+    evs = ([e for e in client.events if e["event"] != "connect"][-recent_events:]
+           if recent_events > 0 else [])
     if evs:
         out.append("recent events:")
         for e in evs:

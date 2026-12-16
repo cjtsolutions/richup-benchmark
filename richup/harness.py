@@ -76,6 +76,10 @@ ARG_NAMES: dict[str, tuple[str, ...]] = {
 }
 
 
+class StopEpisode(Exception):
+    """An agent can stop the run with a short, trace-safe reason."""
+
+
 class Trace:
     """JSONL episode recorder."""
 
@@ -159,9 +163,7 @@ class AgentHarness:
     # ------------------------------------------------------------------ obs
     def _observation(self) -> dict:
         c = self.session.client
-        evs = list(c.events)
-        new = evs[self._cursor:]
-        self._cursor = len(evs)
+        self._cursor, new = c.events_since(self._cursor)
         return {
             "state": st.summarize(c),
             "board": st.render(c, recent_events=0),
@@ -178,17 +180,17 @@ class AgentHarness:
             return False
         return st.find_player(gs, c.self_player_id) is None
 
-    def _clock_fallback(self) -> str | None:
+    def _clock_fallback(self, *, timed_out: bool = False) -> str | None:
         """If my turn clock is inside the safety margin, return the server's
         own default action (roll if unrolled else end-turn)."""
         c = self.session.client
         s = st.summarize(c)
         t = s.get("turn") or {}
         clk = s.get("clock") or {}
-        if not t.get("isMyTurn"):
+        if not t.get("isMyTurn") or s.get("auction"):
             return None
         left = clk.get("turnExpiresInMs")
-        if left is None or left > self.clock_margin_ms:
+        if not timed_out and (left is None or left > self.clock_margin_ms):
             return None
         return "roll_dice" if not t.get("cubesRolledInTurn") else "end_turn"
 
@@ -199,7 +201,8 @@ class AgentHarness:
         s = st.summarize(c)
         t = s.get("turn") or {}
         clk = s.get("clock") or {}
-        if t.get("isMyTurn") and clk.get("turnExpiresInMs") is not None:
+        if (t.get("isMyTurn") and not s.get("auction")
+                and clk.get("turnExpiresInMs") is not None):
             clock_budget = max(
                 0.0, (clk["turnExpiresInMs"] - self.clock_margin_ms) / 1000)
             budget = clock_budget if budget is None else min(budget,
@@ -302,6 +305,7 @@ class AgentHarness:
                 await c.sync()
 
             steps = 0
+            aborted = None
             removed = False
             while not c.game_ended.is_set() and steps < max_steps:
                 if self._removed_from_game():
@@ -328,16 +332,21 @@ class AgentHarness:
                         else:
                             decision = await asyncio.wait_for(
                                 self.agent.decide(obs), timeout=deadline)
+                    except StopEpisode as exc:
+                        aborted = str(exc)
+                        break
                     except asyncio.TimeoutError:
-                        fallback = self._clock_fallback()
+                        fallback = self._clock_fallback(timed_out=True)
                         decision = {"action": fallback or "wait"}
                         self.timeout_fallbacks += 1
                         self.trace.write("decision_timeout", {
                             "deadline_s": deadline, "fallback": fallback})
-                        log.info("decide() exceeded %.1fs -> %s",
+                        log.info("decision timeout (budget %ss) -> %s",
                                  deadline, fallback or "wait")
                     except Exception as e:  # noqa: BLE001
                         log.warning("agent decide() raised: %s", e)
+                if c.game_ended.is_set():
+                    break
                 action = (decision or {}).get("action", "wait")
                 args = (decision or {}).get("args", {})
                 result = None
@@ -359,6 +368,8 @@ class AgentHarness:
                    "removed": removed,
                    "timeout_fallbacks": self.timeout_fallbacks,
                    "me": c.self_player_id}
+            if aborted or (steps >= max_steps and not c.game_ended.is_set()):
+                end["aborted"] = aborted or "max_steps"
             self.trace.write("ended", end)
             return end
         finally:
